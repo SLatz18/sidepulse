@@ -39,6 +39,11 @@ POST_TOOL_WORKING_VISIBLE_SECONDS = 2 * 60.0
 # command (sleep/poll loops, long builds), not the agent working: show it idle
 # until the next event. Measured 2026-11-27 on 8,908 Claude Bash calls: p90 14s.
 BASH_WAIT_IDLE_SECONDS = 30.0
+# Rex drives the light (sidepulse-companion#2). Lines from the companion's Rex bridge carry this source tag.
+# While a Claude session is Rex-owned, its own hook status lines (main AND subagent keys) are dropped, so Rex's
+# state wins and the PermissionRequest hold can never re-trap a denied prompt. Only the hook's foreground-Bash
+# bookkeeping still runs (for the 30s dark rule). No bridge running = no owned sessions = hook-only, as before.
+REX_BRIDGE_SOURCE = "rex-bridge"
 
 
 @dataclass(frozen=True)
@@ -404,11 +409,20 @@ class LiveAgentMonitor:
         self.metadata_by_session: dict[str, StatusMetadata] = {}
         self.metadata_by_status: dict[str, StatusMetadata] = {}
         self.pending_permissions_by_key: dict[str, set[str]] = {}
+        self.rex_owned_sessions: set[str] = set()
+        self.bash_pending_by_session: dict[str, dict[str, datetime]] = {}
         self.load_latest_state()
         self.reconcile_recovery_sources()
 
     def ingest_record(self, record: HookEvent) -> None:
         with self.lock:
+            if record.provider == "claude":
+                if record.raw.get("source") == REX_BRIDGE_SOURCE:
+                    self._ingest_rex_record(record)
+                    return
+                track_foreground_bash(record, self.bash_pending_by_session)  # hook lines only
+                if record.session_id and record.session_id in self.rex_owned_sessions:
+                    return  # Rex owns this session: its hook status lines (any key) do not drive the light
             metadata = metadata_for_record(
                 record,
                 self.metadata_by_session,
@@ -429,10 +443,48 @@ class LiveAgentMonitor:
             self.statuses_by_key[status.agent_id] = status
             self.write_latest_state()
 
+    def _ingest_rex_record(self, record: HookEvent) -> None:
+        sid = record.session_id
+        if not sid:
+            return
+        metadata = metadata_for_record(record, self.metadata_by_session, self.metadata_by_status)
+        status = status_from_event(record, metadata)
+        if status is None:
+            return
+        if record.event_name == "SessionEnd":
+            self.rex_owned_sessions.discard(sid)  # the Rex record is gone: back to hook-only for this id
+        else:
+            self.rex_owned_sessions.add(sid)
+            for key, old in list(self.statuses_by_key.items()):
+                if old.session_id == sid and key != status.agent_id and old.provider == "claude":
+                    del self.statuses_by_key[key]  # stale subagent rows from before Rex owned it
+            for key in [k for k in self.pending_permissions_by_key if k.endswith(sid)]:
+                self.pending_permissions_by_key.pop(key, None)
+        # no should_ignore_status_transition: Rex state is authoritative, never held
+        self.statuses_by_key[status.agent_id] = status
+        self.write_latest_state()
+
+    def _rex_effective(self, status: AgentStatus, now: datetime) -> AgentStatus:
+        """30s Bash-wait rule, Rex form: Rex reports plain `working` through a foreground shell wait (measured
+        2026-11-28), so a Rex-owned WORKING main status goes dark once a hook-reported foreground Bash has been
+        pending more than BASH_WAIT_IDLE_SECONDS, counted from the LATER of that Bash's PreToolUse and the Rex
+        working report (an approval that took 40s must not go dark the instant it is approved)."""
+        sid = status.session_id
+        if (not sid or sid not in self.rex_owned_sessions or status.mode != AgentMode.WORKING
+                or status.agent_id != f"claude:session:{sid}"):
+            return status
+        pending = self.bash_pending_by_session.get(sid)
+        if not pending:
+            return status
+        start = max(max(pending.values()), status.updated_at)
+        if (now - start).total_seconds() > BASH_WAIT_IDLE_SECONDS:
+            return _replace_mode(status, AgentMode.IDLE_READY)
+        return status
+
     def snapshot(self, include_stale: bool = False) -> MonitorSnapshot:
         now = datetime.now(timezone.utc)
         with self.lock:
-            statuses = tuple(self.statuses_by_key.values())
+            statuses = tuple(self._rex_effective(s, now) for s in self.statuses_by_key.values())
         return snapshot_from_statuses(
             statuses,
             sources=self.sources,
@@ -1375,6 +1427,29 @@ def agent_status_from_dict(data: object) -> AgentStatus | None:
 
 def status_counts_active(status: AgentStatus) -> bool:
     return status.mode not in {AgentMode.COMPLETED, AgentMode.IDLE_READY}
+
+
+def track_foreground_bash(record: HookEvent, pending_by_session: dict[str, dict[str, datetime]]) -> None:
+    """Hook-side bookkeeping of foreground Bash calls per Claude session (feeds the Rex-form dark rule)."""
+    sid = record.session_id
+    if not sid:
+        return
+    if record.event_name in {"Stop", "UserPromptSubmit", "SessionEnd", "Interrupt", "StopFailure"} and not record.agent_id:
+        pending_by_session.pop(sid, None)
+        return
+    tool = _string_or_none(record.raw.get("tool_name")) or record.tool_name
+    if tool != "Bash":
+        return
+    tool_input = record.raw.get("tool_input") if isinstance(record.raw.get("tool_input"), dict) else {}
+    key = _string_or_none(record.raw.get("tool_use_id")) or permission_signature(record) or "bash"
+    if record.event_name == "PreToolUse" and not tool_input.get("run_in_background"):
+        pending_by_session.setdefault(sid, {})[key] = record.logged_at
+    elif record.event_name in {"PostToolUse", "PostToolUseFailure", "PermissionDenied"}:
+        pending = pending_by_session.get(sid)
+        if pending is not None:
+            pending.pop(key, None)
+            if not pending:
+                pending_by_session.pop(sid, None)
 
 
 def track_pending_permissions(
