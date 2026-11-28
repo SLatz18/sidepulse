@@ -183,6 +183,12 @@ class RexBashWaitTests(unittest.TestCase):
         m = _monitor(rex(THRESHOLD + 20, "working"), bash(THRESHOLD + 15, "PreToolUse", run_in_background=True))
         self.assertEqual(_mode(m), AgentMode.WORKING)
 
+    def test_bash_started_after_last_rex_update_stays_lit(self) -> None:
+        # Mitchell 11/28: Rex working at T0 (msg unchanged, so no newer update), Bash PreToolUse at T0+25s,
+        # now T0+40s = 15s into the command: lit. A clock taken from Rex only would call it 40s and go dark.
+        m = _monitor(rex(40, "working"), bash(15, "PreToolUse"))
+        self.assertEqual(_mode(m), AgentMode.WORKING)
+
     def test_slow_approval_then_short_command_stays_lit(self) -> None:
         # condition 2: PreToolUse at -45s, Scott approves at -5s (Rex working), command still running: lit.
         m = _monitor(rex(46, "working"), bash(45, "PreToolUse"), rex(44, "blocked"), rex(5, "working"))
