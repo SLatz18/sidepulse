@@ -136,6 +136,29 @@ class RexOwnershipTests(unittest.TestCase):
         m.ingest_record(hook(5, "UserPromptSubmit", prompt="again"))  # a later non-Rex run of the same id
         self.assertEqual(_mode(m), AgentMode.WORKING)
 
+    def test_ownership_expires_without_bridge_lines(self) -> None:
+        # Mitchell 11/28: a dead bridge must not freeze the light; after 3x resend with no bridge line, hooks drive
+        t = [1000.0]
+        m = LiveAgentMonitor()
+        m.wall_clock = lambda: t[0]
+        m.ingest_record(rex(5, "working"))
+        m.ingest_record(perm(4))
+        self.assertEqual(_mode(m), AgentMode.WORKING)  # still owned: hook dropped
+        t[0] += collector_module.REX_OWNERSHIP_TTL_SECONDS + 1
+        m.ingest_record(perm(1))
+        self.assertEqual(_mode(m), AgentMode.WAITING_FOR_INPUT)  # expired: the hook PermissionRequest drives it
+        self.assertNotIn(SID, m.rex_owned_sessions)
+
+    def test_live_bridge_keeps_ownership(self) -> None:
+        t = [1000.0]
+        m = LiveAgentMonitor()
+        m.wall_clock = lambda: t[0]
+        m.ingest_record(rex(5, "working"))
+        for _ in range(5):
+            t[0] += 60; m.ingest_record(rex(5, "working"))  # the 60s resend
+        m.ingest_record(perm(1))
+        self.assertEqual(_mode(m), AgentMode.WORKING)
+
     def test_no_bridge_is_hook_only(self) -> None:
         m = _monitor(perm(10), hook(5, "PreToolUse", tool_name="Read", tool_input={"file_path": "/x"}))
         self.assertEqual(m.rex_owned_sessions, set())

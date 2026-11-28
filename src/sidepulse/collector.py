@@ -44,6 +44,9 @@ BASH_WAIT_IDLE_SECONDS = 30.0
 # state wins and the PermissionRequest hold can never re-trap a denied prompt. Only the hook's foreground-Bash
 # bookkeeping still runs (for the 30s dark rule). No bridge running = no owned sessions = hook-only, as before.
 REX_BRIDGE_SOURCE = "rex-bridge"
+# Ownership expires when no bridge line for a session has ARRIVED (receipt wall clock, not logged_at) for 3x the
+# bridge's 60s resend: a crashed or booted-out bridge hands the session back to its hooks within 3 minutes.
+REX_OWNERSHIP_TTL_SECONDS = 180.0
 
 
 @dataclass(frozen=True)
@@ -410,6 +413,8 @@ class LiveAgentMonitor:
         self.metadata_by_status: dict[str, StatusMetadata] = {}
         self.pending_permissions_by_key: dict[str, set[str]] = {}
         self.rex_owned_sessions: set[str] = set()
+        self.rex_seen_at: dict[str, float] = {}
+        self.wall_clock = time.time
         self.bash_pending_by_session: dict[str, dict[str, datetime]] = {}
         self.load_latest_state()
         self.reconcile_recovery_sources()
@@ -421,7 +426,7 @@ class LiveAgentMonitor:
                     self._ingest_rex_record(record)
                     return
                 track_foreground_bash(record, self.bash_pending_by_session)  # hook lines only
-                if record.session_id and record.session_id in self.rex_owned_sessions:
+                if record.session_id and self._rex_owned(record.session_id):
                     return  # Rex owns this session: its hook status lines (any key) do not drive the light
             metadata = metadata_for_record(
                 record,
@@ -443,16 +448,27 @@ class LiveAgentMonitor:
             self.statuses_by_key[status.agent_id] = status
             self.write_latest_state()
 
+    def _rex_owned(self, sid: str) -> bool:
+        if sid not in self.rex_owned_sessions:
+            return False
+        if self.wall_clock() - self.rex_seen_at.get(sid, 0.0) > REX_OWNERSHIP_TTL_SECONDS:
+            self.rex_owned_sessions.discard(sid)  # bridge gone: hooks drive this session again
+            self.rex_seen_at.pop(sid, None)
+            return False
+        return True
+
     def _ingest_rex_record(self, record: HookEvent) -> None:
         sid = record.session_id
         if not sid:
             return
+        self.rex_seen_at[sid] = self.wall_clock()
         metadata = metadata_for_record(record, self.metadata_by_session, self.metadata_by_status)
         status = status_from_event(record, metadata)
         if status is None:
             return
         if record.event_name == "SessionEnd":
             self.rex_owned_sessions.discard(sid)  # the Rex record is gone: back to hook-only for this id
+            self.rex_seen_at.pop(sid, None)
         else:
             self.rex_owned_sessions.add(sid)
             for key, old in list(self.statuses_by_key.items()):
@@ -470,7 +486,7 @@ class LiveAgentMonitor:
         pending more than BASH_WAIT_IDLE_SECONDS, counted from the LATER of that Bash's PreToolUse and the Rex
         working report (an approval that took 40s must not go dark the instant it is approved)."""
         sid = status.session_id
-        if (not sid or sid not in self.rex_owned_sessions or status.mode != AgentMode.WORKING
+        if (not sid or not self._rex_owned(sid) or status.mode != AgentMode.WORKING
                 or status.agent_id != f"claude:session:{sid}"):
             return status
         pending = self.bash_pending_by_session.get(sid)
