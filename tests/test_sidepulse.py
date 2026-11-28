@@ -234,7 +234,7 @@ class AgentMonitorTests(unittest.TestCase):
                         "event": {
                             "hook_event_name": "PreToolUse",
                             "session_id": "codex-session",
-                            "tool_name": "Bash",
+                            "tool_name": "Read",
                         },
                     }
                 )
@@ -6922,7 +6922,7 @@ class AgentMonitorTests(unittest.TestCase):
                         "event": {
                             "hook_event_name": "PreToolUse",
                             "session_id": "codex-session",
-                            "tool_name": "Bash",
+                            "tool_name": "Read",
                         },
                     }
                 )
@@ -8022,7 +8022,7 @@ team id YOUR_TEAM_ID, push key '/path/to/AuthKey_YOUR_KEY_ID.p8'
                                     "hook_event_name": "PreToolUse",
                                     "session_id": session_id,
                                     "cwd": "/Users/pero/pgit/sidepulse",
-                                    "tool_name": "Bash",
+                                    "tool_name": "Read",
                                 },
                             }
                         ),

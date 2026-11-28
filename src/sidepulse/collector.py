@@ -35,6 +35,10 @@ CODEX_SESSION_INDEX_MAX_LINES = 5000
 COMPLETED_VISIBLE_SECONDS = 20 * 60.0
 IDLE_VISIBLE_SECONDS = 0.0
 POST_TOOL_WORKING_VISIBLE_SECONDS = 2 * 60.0
+# A foreground Bash call left unmatched this long is the agent waiting on a
+# command (sleep/poll loops, long builds), not the agent working: show it idle
+# until the next event. Measured 2026-11-27 on 8,908 Claude Bash calls: p90 14s.
+BASH_WAIT_IDLE_SECONDS = 30.0
 
 
 @dataclass(frozen=True)
@@ -1310,7 +1314,16 @@ def status_for_snapshot(
     now: datetime,
     *,
     post_tool_working_visible_seconds: float,
+    bash_wait_idle_seconds: float = BASH_WAIT_IDLE_SECONDS,
 ) -> AgentStatus:
+    if (
+        status.mode == AgentMode.TOOL_RUNNING
+        and status.event_name == "PreToolUse"
+        and status.tool_name == "Bash"
+        and bash_wait_idle_seconds > 0
+        and status.age_seconds(now) > bash_wait_idle_seconds
+    ):
+        return _replace_mode(status, AgentMode.IDLE_READY)
     if (
         status.mode == AgentMode.WORKING
         and status.event_name == "PostToolUse"
