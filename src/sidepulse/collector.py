@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import dataclasses
 import json
 import re
 import threading
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -426,6 +427,11 @@ class LiveAgentMonitor:
                     self._ingest_rex_record(record)
                     return
                 track_foreground_bash(record, self.bash_pending_by_session)  # hook lines only
+                if _is_session_close(record):
+                    self.rex_owned_sessions.discard(record.session_id)  # the process is gone, owned or not
+                    self.rex_seen_at.pop(record.session_id, None)
+                    self._expire_closed_session(record)
+                    return
                 if record.session_id and self._rex_owned(record.session_id):
                     return  # Rex owns this session: its hook status lines (any key) do not drive the light
             metadata = metadata_for_record(
@@ -448,6 +454,27 @@ class LiveAgentMonitor:
             self.statuses_by_key[status.agent_id] = status
             self.write_latest_state()
 
+    def _expire_closed_session(self, record: HookEvent) -> None:
+        """Closing a session clears its green and never re-arms it (sidepulse-companion#3). A main-session
+        SessionEnd (hook or bridge, either order) writes the main row and every other Claude row of that
+        session (subagents) as COMPLETED, backdated past THIS monitor's completed window: expired, lights
+        nothing. COMPLETED, not idle, for the reason the companion's synthetic_line documents."""
+        sid = record.session_id
+        metadata = metadata_for_record(record, self.metadata_by_session, self.metadata_by_status)
+        status = status_from_event(record, metadata)
+        if status is None or not sid:
+            return
+        self.pending_permissions_by_key = {k: v for k, v in self.pending_permissions_by_key.items()
+                                           if not k.endswith(sid)}
+        expired_at = datetime.fromtimestamp(self.wall_clock(), timezone.utc) - timedelta(
+            seconds=self.completed_visible_seconds + 60)
+        for key, old in list(self.statuses_by_key.items()):
+            if old.provider == "claude" and old.session_id == sid and key != status.agent_id:
+                self.statuses_by_key[key] = dataclasses.replace(old, mode=AgentMode.COMPLETED, updated_at=expired_at)
+        self.statuses_by_key[status.agent_id] = dataclasses.replace(
+            status, mode=AgentMode.COMPLETED, updated_at=expired_at)
+        self.write_latest_state()
+
     def _rex_owned(self, sid: str) -> bool:
         if sid not in self.rex_owned_sessions:
             return False
@@ -469,6 +496,9 @@ class LiveAgentMonitor:
         if record.event_name == "SessionEnd":
             self.rex_owned_sessions.discard(sid)  # the Rex record is gone: back to hook-only for this id
             self.rex_seen_at.pop(sid, None)
+            if _is_session_close(record):
+                self._expire_closed_session(record)
+                return
         else:
             self.rex_owned_sessions.add(sid)
             for key, old in list(self.statuses_by_key.items()):
@@ -1443,6 +1473,11 @@ def agent_status_from_dict(data: object) -> AgentStatus | None:
 
 def status_counts_active(status: AgentStatus) -> bool:
     return status.mode not in {AgentMode.COMPLETED, AgentMode.IDLE_READY}
+
+
+def _is_session_close(record: HookEvent) -> bool:
+    return record.provider == "claude" and record.event_name == "SessionEnd" and bool(record.session_id) \
+        and not record.agent_id
 
 
 def track_foreground_bash(record: HookEvent, pending_by_session: dict[str, dict[str, datetime]]) -> None:
