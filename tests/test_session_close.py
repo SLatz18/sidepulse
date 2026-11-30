@@ -1,6 +1,6 @@
 """Fork-local: closing a Claude session clears its green and never re-arms it (sidepulse-companion#3).
 
-Both arrival orders (bridge SessionEnd first, hook SessionEnd first), Rex-owned and hooks-only, subagent rows
+Both arrival orders (bridge SessionEnd first, hook SessionEnd first), externally owned and hooks-only, subagent rows
 included. The backdate uses the MONITOR's completed_visible_seconds, so a non-default window is tested too.
 """
 from __future__ import annotations
@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from sidepulse.collector import LiveAgentMonitor
 from sidepulse.models import AgentMode
 
-from test_rex_source import hook, rex, SID
+from test_external_source import hook, ext, SID
 
 
 def lit(m: LiveAgentMonitor) -> bool:
@@ -48,28 +48,28 @@ class SessionCloseTests(unittest.TestCase):
         self.assertTrue(all(s.mode == AgentMode.COMPLETED for s in m.statuses_by_key.values()))
 
     def test_bridge_first_then_hook(self) -> None:
-        m = feed(LiveAgentMonitor(), rex(30, "working"), rex(10, "done"))
+        m = feed(LiveAgentMonitor(), ext(30, "working"), ext(10, "done"))
         self.assertTrue(lit(m))
-        feed(m, rex(1, "removed"))
+        feed(m, ext(1, "removed"))
         self.assertFalse(lit(m))
         feed(m, hook(0.5, "SessionEnd"))  # arrives unowned now: must not re-arm
         self.assertFalse(lit(m))
 
     def test_hook_first_then_bridge(self) -> None:
-        m = feed(LiveAgentMonitor(), rex(30, "working"), rex(10, "done"))
-        feed(m, hook(1, "SessionEnd"))  # still Rex-owned at this point
+        m = feed(LiveAgentMonitor(), ext(30, "working"), ext(10, "done"))
+        feed(m, hook(1, "SessionEnd"))  # still externally owned at this point
         self.assertFalse(lit(m))
-        feed(m, rex(0.5, "removed"))
+        feed(m, ext(0.5, "removed"))
         self.assertFalse(lit(m))
 
-    def test_rex_owned_close_clears_subagent_rows_both_orders(self) -> None:
+    def test_externally_owned_close_clears_subagent_rows_both_orders(self) -> None:
         for order in ("bridge", "hook"):
-            m = feed(LiveAgentMonitor(), rex(30, "working"), rex(10, "done"))
-            # a fresh completed subagent row of this session (Rex takeover drops old ones; plant one directly)
+            m = feed(LiveAgentMonitor(), ext(30, "working"), ext(10, "done"))
+            # a fresh completed subagent row of this session (external takeover drops old ones; plant one directly)
             sub = feed(LiveAgentMonitor(), sub_stop(5)).statuses_by_key
             self.assertEqual(len(sub), 1)
             m.statuses_by_key.update(sub)
-            ends = [rex(1, "removed"), hook(0.5, "SessionEnd")]
+            ends = [ext(1, "removed"), hook(0.5, "SessionEnd")]
             feed(m, *(ends if order == "bridge" else ends[::-1]))
             self.assertFalse(lit(m), order)
             self.assertEqual(len(m.statuses_by_key), 2, order)
