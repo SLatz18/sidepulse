@@ -40,14 +40,14 @@ POST_TOOL_WORKING_VISIBLE_SECONDS = 2 * 60.0
 # command (sleep/poll loops, long builds), not the agent working: show it idle
 # until the next event. Measured 2026-11-27 on 8,908 Claude Bash calls: p90 14s.
 BASH_WAIT_IDLE_SECONDS = 30.0
-# Rex drives the light (sidepulse-companion#2). Lines from the companion's Rex bridge carry this source tag.
-# While a Claude session is Rex-owned, its own hook status lines (main AND subagent keys) are dropped, so Rex's
-# state wins and the PermissionRequest hold can never re-trap a denied prompt. Only the hook's foreground-Bash
+# An external source can drive the light for a Claude session (sidepulse-companion#2). Lines from such a bridge
+# carry a non-empty string in this top-level field. While a Claude session is externally owned, its own hook
+# status lines (main AND subagent keys) are dropped, so the external state wins and the PermissionRequest hold can never re-trap a denied prompt. Only the hook's foreground-Bash
 # bookkeeping still runs (for the 30s dark rule). No bridge running = no owned sessions = hook-only, as before.
-REX_BRIDGE_SOURCE = "rex-bridge"
+EXTERNAL_SOURCE_FIELD = "external_source"
 # Ownership expires when no bridge line for a session has ARRIVED (receipt wall clock, not logged_at) for 3x the
 # bridge's 60s resend: a crashed or booted-out bridge hands the session back to its hooks within 3 minutes.
-REX_OWNERSHIP_TTL_SECONDS = 180.0
+EXTERNAL_OWNERSHIP_TTL_SECONDS = 180.0
 
 
 @dataclass(frozen=True)
@@ -413,8 +413,8 @@ class LiveAgentMonitor:
         self.metadata_by_session: dict[str, StatusMetadata] = {}
         self.metadata_by_status: dict[str, StatusMetadata] = {}
         self.pending_permissions_by_key: dict[str, set[str]] = {}
-        self.rex_owned_sessions: set[str] = set()
-        self.rex_seen_at: dict[str, float] = {}
+        self.external_owned_sessions: set[str] = set()
+        self.external_seen_at: dict[str, float] = {}
         self.wall_clock = time.time
         self.bash_pending_by_session: dict[str, dict[str, datetime]] = {}
         self.load_latest_state()
@@ -423,17 +423,17 @@ class LiveAgentMonitor:
     def ingest_record(self, record: HookEvent) -> None:
         with self.lock:
             if record.provider == "claude":
-                if record.raw.get("source") == REX_BRIDGE_SOURCE:
-                    self._ingest_rex_record(record)
+                if _external_source(record):
+                    self._ingest_external_record(record)
                     return
                 track_foreground_bash(record, self.bash_pending_by_session)  # hook lines only
                 if _is_session_close(record):
-                    self.rex_owned_sessions.discard(record.session_id)  # the process is gone, owned or not
-                    self.rex_seen_at.pop(record.session_id, None)
+                    self.external_owned_sessions.discard(record.session_id)  # the process is gone, owned or not
+                    self.external_seen_at.pop(record.session_id, None)
                     self._expire_closed_session(record)
                     return
-                if record.session_id and self._rex_owned(record.session_id):
-                    return  # Rex owns this session: its hook status lines (any key) do not drive the light
+                if record.session_id and self._external_owned(record.session_id):
+                    return  # externally owned: its hook status lines (any key) do not drive the light
             metadata = metadata_for_record(
                 record,
                 self.metadata_by_session,
@@ -475,48 +475,48 @@ class LiveAgentMonitor:
             status, mode=AgentMode.COMPLETED, updated_at=expired_at)
         self.write_latest_state()
 
-    def _rex_owned(self, sid: str) -> bool:
-        if sid not in self.rex_owned_sessions:
+    def _external_owned(self, sid: str) -> bool:
+        if sid not in self.external_owned_sessions:
             return False
-        if self.wall_clock() - self.rex_seen_at.get(sid, 0.0) > REX_OWNERSHIP_TTL_SECONDS:
-            self.rex_owned_sessions.discard(sid)  # bridge gone: hooks drive this session again
-            self.rex_seen_at.pop(sid, None)
+        if self.wall_clock() - self.external_seen_at.get(sid, 0.0) > EXTERNAL_OWNERSHIP_TTL_SECONDS:
+            self.external_owned_sessions.discard(sid)  # bridge gone: hooks drive this session again
+            self.external_seen_at.pop(sid, None)
             return False
         return True
 
-    def _ingest_rex_record(self, record: HookEvent) -> None:
+    def _ingest_external_record(self, record: HookEvent) -> None:
         sid = record.session_id
         if not sid:
             return
-        self.rex_seen_at[sid] = self.wall_clock()
+        self.external_seen_at[sid] = self.wall_clock()
         metadata = metadata_for_record(record, self.metadata_by_session, self.metadata_by_status)
         status = status_from_event(record, metadata)
         if status is None:
             return
         if record.event_name == "SessionEnd":
-            self.rex_owned_sessions.discard(sid)  # the Rex record is gone: back to hook-only for this id
-            self.rex_seen_at.pop(sid, None)
+            self.external_owned_sessions.discard(sid)  # the external record is gone: back to hook-only for this id
+            self.external_seen_at.pop(sid, None)
             if _is_session_close(record):
                 self._expire_closed_session(record)
                 return
         else:
-            self.rex_owned_sessions.add(sid)
+            self.external_owned_sessions.add(sid)
             for key, old in list(self.statuses_by_key.items()):
                 if old.session_id == sid and key != status.agent_id and old.provider == "claude":
-                    del self.statuses_by_key[key]  # stale subagent rows from before Rex owned it
+                    del self.statuses_by_key[key]  # stale subagent rows from before the external source owned it
             for key in [k for k in self.pending_permissions_by_key if k.endswith(sid)]:
                 self.pending_permissions_by_key.pop(key, None)
-        # no should_ignore_status_transition: Rex state is authoritative, never held
+        # no should_ignore_status_transition: external state is authoritative, never held
         self.statuses_by_key[status.agent_id] = status
         self.write_latest_state()
 
-    def _rex_effective(self, status: AgentStatus, now: datetime) -> AgentStatus:
-        """30s Bash-wait rule, Rex form: Rex reports plain `working` through a foreground shell wait (measured
-        2026-11-28), so a Rex-owned WORKING main status goes dark once a hook-reported foreground Bash has been
-        pending more than BASH_WAIT_IDLE_SECONDS, counted from the LATER of that Bash's PreToolUse and the Rex
+    def _external_effective(self, status: AgentStatus, now: datetime) -> AgentStatus:
+        """30s Bash-wait rule, external form: an external source may report plain `working` through a foreground
+        shell wait (measured 2026-11-28, sidepulse-companion#2), so an externally owned WORKING main status goes dark once a hook-reported foreground Bash has been
+        pending more than BASH_WAIT_IDLE_SECONDS, counted from the LATER of that Bash's PreToolUse and the external
         working report (an approval that took 40s must not go dark the instant it is approved)."""
         sid = status.session_id
-        if (not sid or not self._rex_owned(sid) or status.mode != AgentMode.WORKING
+        if (not sid or not self._external_owned(sid) or status.mode != AgentMode.WORKING
                 or status.agent_id != f"claude:session:{sid}"):
             return status
         pending = self.bash_pending_by_session.get(sid)
@@ -530,7 +530,7 @@ class LiveAgentMonitor:
     def snapshot(self, include_stale: bool = False) -> MonitorSnapshot:
         now = datetime.now(timezone.utc)
         with self.lock:
-            statuses = tuple(self._rex_effective(s, now) for s in self.statuses_by_key.values())
+            statuses = tuple(self._external_effective(s, now) for s in self.statuses_by_key.values())
         return snapshot_from_statuses(
             statuses,
             sources=self.sources,
@@ -1475,13 +1475,18 @@ def status_counts_active(status: AgentStatus) -> bool:
     return status.mode not in {AgentMode.COMPLETED, AgentMode.IDLE_READY}
 
 
+def _external_source(record: HookEvent) -> bool:
+    value = record.raw.get(EXTERNAL_SOURCE_FIELD)
+    return isinstance(value, str) and bool(value.strip())
+
+
 def _is_session_close(record: HookEvent) -> bool:
     return record.provider == "claude" and record.event_name == "SessionEnd" and bool(record.session_id) \
         and not record.agent_id
 
 
 def track_foreground_bash(record: HookEvent, pending_by_session: dict[str, dict[str, datetime]]) -> None:
-    """Hook-side bookkeeping of foreground Bash calls per Claude session (feeds the Rex-form dark rule)."""
+    """Hook-side bookkeeping of foreground Bash calls per Claude session (feeds the external-form dark rule)."""
     sid = record.session_id
     if not sid:
         return
